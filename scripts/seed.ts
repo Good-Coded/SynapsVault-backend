@@ -83,14 +83,29 @@ async function seedResources(publisherId: string, onchain: boolean) {
   };
 
   const existing = await db
-    .select({ title: resources.title })
+    .select({
+      id: resources.id,
+      title: resources.title,
+      description: resources.description,
+      price: resources.price,
+      contentHash: resources.contentHash,
+      mimeType: resources.mimeType,
+      onchainStatus: resources.onchainStatus,
+    })
     .from(resources)
     .where(eq(resources.publisherId, publisherId));
 
-  const existingTitles = new Set(existing.map((r) => r.title));
+  const existingByTitle = new Map(existing.map((r) => [r.title, r]));
+  const existingTitles = new Set(existingByTitle.keys());
 
   for (const sample of SAMPLE_RESOURCES) {
     if (existingTitles.has(sample.title)) {
+      const row = existingByTitle.get(sample.title)!;
+      if (onchain && row.onchainStatus !== "registered") {
+        console.log(`  Registering existing "${sample.title}" on-chain (id: ${row.id})`);
+        await track(row);
+        continue;
+      }
       console.log(`  Skipping "${sample.title}" (already exists)`);
       continue;
     }
