@@ -15,7 +15,7 @@
  */
 
 import { and, asc, eq, gt } from "drizzle-orm";
-import { db } from "../src/db/client.js";
+import { db, pgClient } from "../src/db/client.js";
 import { resources } from "../src/db/schema.js";
 import { contract } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASE, registryClient, registryKeypair } from "../src/services/registryClient.js";
@@ -210,8 +210,18 @@ async function main() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch((error) => {
-    console.error("Backfill failed:", error);
-    process.exit(1);
-  });
+  let exitCode = 0;
+  main()
+    .catch((error) => {
+      console.error("Backfill failed:", error);
+      exitCode = 1;
+    })
+    .finally(async () => {
+      try {
+        await pgClient.end({ timeout: 5 });
+      } catch (error) {
+        console.error("Failed to close database client:", error);
+      }
+      process.exit(exitCode);
+    });
 }
