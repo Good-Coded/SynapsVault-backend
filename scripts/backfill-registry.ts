@@ -15,7 +15,7 @@
  */
 
 import { and, asc, eq, gt } from "drizzle-orm";
-import { db } from "../src/db/client.js";
+import { db, pgClient } from "../src/db/client.js";
 import { resources } from "../src/db/schema.js";
 import { contract } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASE, registryClient, registryKeypair } from "../src/services/registryClient.js";
@@ -23,6 +23,8 @@ import { config } from "../src/config.js";
 import { usdcToStroops } from "../src/utils/usdc.js";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
+import { RegistryPersistError, registerAndReconcile } from "./registry-reconcile.js";
+import { resourceExists } from "../src/services/registryClient.js";
 
 interface BackfillStats {
   totalListed: number;
@@ -204,22 +206,26 @@ async function main() {
         mimeType: resource.mimeType,
       });
 
-      // Register on-chain
-      const tx = await registryClient.register({
-        creator: registryKeypair.publicKey(),
-        id: resource.id,
-        price: BigInt(priceStroops),
-        metadata,
-        tags: [],
+      // Verify chain state first, submit if needed, then persist status
+      await registerAndReconcile(resource.id, {
+        existsOnChain: resourceExists,
+        submit: async () => {
+          const tx = await registryClient.register({
+            creator: registryKeypair.publicKey(),
+            id: resource.id,
+            price: BigInt(priceStroops),
+            metadata,
+            tags: [],
+          });
+          await tx.signAndSend(contract.basicNodeSigner(registryKeypair, NETWORK_PASSPHRASE));
+        },
+        markRegistered: async () => {
+          await db
+            .update(resources)
+            .set({ onchainStatus: "registered" })
+            .where(eq(resources.id, resource.id));
+        },
       });
-
-      await tx.signAndSend(contract.basicNodeSigner(registryKeypair, NETWORK_PASSPHRASE));
-
-      // Update database status
-      await db
-        .update(resources)
-        .set({ onchainStatus: "registered" })
-        .where(eq(resources.id, resource.id));
 
       stats.registered++;
       console.log(`  ✓ Registered successfully`);
@@ -229,6 +235,9 @@ async function main() {
       stats.errors.push({ resourceId: resource.id, error: errorMsg });
 
       console.log(`  ✗ Failed: ${errorMsg}`);
+
+      // Chain succeeded but DB write failed: leave status untouched so a retry reconciles
+      if (error instanceof RegistryPersistError) return;
 
       // Update database to reflect failure
       await db
@@ -317,4 +326,19 @@ if (invokedDirectly) {
     console.error("Backfill failed:", error);
     process.exit(1);
   });
+if (import.meta.url === `file://${process.argv[1]}`) {
+  let exitCode = 0;
+  main()
+    .catch((error) => {
+      console.error("Backfill failed:", error);
+      exitCode = 1;
+    })
+    .finally(async () => {
+      try {
+        await pgClient.end({ timeout: 5 });
+      } catch (error) {
+        console.error("Failed to close database client:", error);
+      }
+      process.exit(exitCode);
+    });
 }
