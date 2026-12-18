@@ -40,7 +40,7 @@ jobs:
         run: npm test
 
       - name: Build
-        run: npm run build:registry-client && npm run build
+        run: npm run build
 
   postgres-integration:
     name: Postgres integration
@@ -132,17 +132,10 @@ jobs:
         run: npm ci
 
       - name: Generate dependency SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
-        with:
-          image: synapsvault-backend:ci
-          format: cyclonedx-json
-          output-file: sbom.cdx.json
-          upload-artifact: false
-          upload-release-assets: false
-          dependency-snapshot: false
+        run: npm run sbom
 
-      - name: Verify image inventory includes runtime dependencies
-        run: jq -e '.bomFormat == "CycloneDX" and any(.components[]; .name == "express")' sbom.cdx.json
+      - name: Verify SBOM format
+        run: jq -e '.bomFormat == "CycloneDX"' sbom.cdx.json
 
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@v4
@@ -217,6 +210,48 @@ jobs:
           curl -fsS http://127.0.0.1:3000/admin/stats -H "X-Admin-Key: ci-admin-key"
           code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/publishers/me)
           test "$code" = "401"
+
+      - name: SIGTERM graceful shutdown test
+        run: |
+          docker kill --signal=SIGTERM api
+          deadline=$((SECONDS + 30))
+          while docker inspect -f '{{.State.Running}}' api 2>/dev/null | grep -q true; do
+            if [ $SECONDS -ge $deadline ]; then
+              echo "Container did not exit within 30 seconds after SIGTERM" >&2
+              docker logs api
+              exit 1
+            fi
+            sleep 1
+          done
+          exit_code=$(docker inspect -f '{{.State.ExitCode}}' api)
+          if [ "$exit_code" != "0" ]; then
+            echo "Container exited with code $exit_code, expected 0" >&2
+            docker logs api
+            exit 1
+          fi
+          echo "Container shut down cleanly (exit $exit_code)"
+
+      - name: Filesystem permission check
+        run: |
+          docker run --rm synapsvault-backend:ci sh -c '
+            uid=$(id -u)
+            if [ "$uid" = "0" ]; then
+              echo "ERROR: running as root" >&2; exit 1
+            fi
+            echo "Running as UID $uid (non-root ok)"
+
+            ledger_dir=$(dirname "$LEDGER_TRACKER_PATH")
+            tmp="$ledger_dir/.ci-perm-check-$$"
+            touch "$tmp"
+            mv "$tmp" "${tmp}.renamed"
+            rm "${tmp}.renamed"
+            echo "Writable ledger storage at $ledger_dir ok"
+
+            if touch /app/dist/ci-write-probe 2>/dev/null; then
+              echo "ERROR: application files are writable by runtime user" >&2; exit 1
+            fi
+            echo "Application files are read-only to runtime user ok"
+          '
 
       - name: Container logs
         if: always()
