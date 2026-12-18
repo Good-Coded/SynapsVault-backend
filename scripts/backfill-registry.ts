@@ -20,6 +20,7 @@ import { resources } from "../src/db/schema.js";
 import { contract } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASE, registryClient, registryKeypair } from "../src/services/registryClient.js";
 import { config } from "../src/config.js";
+import { usdcToStroops } from "../src/utils/usdc.js";
 
 interface BackfillStats {
   totalListed: number;
@@ -122,7 +123,7 @@ async function main() {
       console.log(`Registering ${resource.id}: "${resource.title}"`);
 
       // Convert price from USDC string to stroops (7 decimals)
-      const priceStroops = Math.round(parseFloat(resource.price) * 10_000_000);
+      const priceStroops = usdcToStroops(resource.price);
 
       // Build metadata string (could be enhanced with more fields)
       const metadata = JSON.stringify({

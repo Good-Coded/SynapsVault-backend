@@ -26,6 +26,12 @@ describe("usdcToStroops", () => {
     expect(usdcToStroops("100.0000001")).toBe(1_000_000_001n);
   });
 
+  it("handles large amounts without floating-point loss", () => {
+    expect(usdcToStroops("9007199254740993.1234567")).toBe(
+      90_071_992_547_409_931_234_567n,
+    );
+  });
+
   it("throws on more than 7 decimal places", () => {
     expect(() => usdcToStroops("0.12345678")).toThrow(/Too many decimal places/);
   });
@@ -36,6 +42,18 @@ describe("usdcToStroops", () => {
 
   it("throws on negative string", () => {
     expect(() => usdcToStroops("-1")).toThrow(/Invalid USDC amount/);
+  });
+
+  it("throws on whitespace and malformed decimal syntax", () => {
+    expect(() => usdcToStroops(" 1")).toThrow(/Invalid USDC amount/);
+    expect(() => usdcToStroops("1.")).toThrow(/Invalid USDC amount/);
+    expect(() => usdcToStroops("1e3")).toThrow(/Invalid USDC amount/);
+  });
+
+  it("rejects values above the i128 maximum", () => {
+    expect(() => usdcToStroops("999999999999999999999999999999999")).toThrow(
+      /i128 maximum/,
+    );
   });
 });
 
@@ -67,5 +85,9 @@ describe("stroopsToUsdc", () => {
 
   it("throws on negative stroops", () => {
     expect(() => stroopsToUsdc(-1n)).toThrow(/non-negative/);
+  });
+
+  it("throws on stroops above the i128 maximum", () => {
+    expect(() => stroopsToUsdc((2n ** 127n))).toThrow(/i128 maximum/);
   });
 });

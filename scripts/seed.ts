@@ -19,6 +19,7 @@ import { createLinkResource } from "../src/services/resourceService.js";
 import { contract } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASE, registryClient, registryKeypair } from "../src/services/registryClient.js";
 import { config } from "../src/config.js";
+import { usdcToStroops } from "../src/utils/usdc.js";
 
 const SEED_EMAIL = "seed-dev@synapsvault.local";
 
@@ -193,7 +194,7 @@ async function registerOnChain(resource: {
     const tx = await registryClient.register({
       creator: registryKeypair.publicKey(),
       id: resource.id,
-      price: BigInt(Math.round(parseFloat(resource.price) * 10_000_000)),
+      price: usdcToStroops(resource.price),
       metadata,
       tags: [],
     });
