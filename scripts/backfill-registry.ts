@@ -134,25 +134,33 @@ export function parseBackfillArgs(argv: string[]): {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--dry-run") {
-      options.isDryRun = true;
-      continue;
-    }
-    if (arg === "--after" || arg === "--limit") {
-      const value = argv[++i];
-      if (!value) throw new Error(`${arg} requires a value`);
-      if (arg === "--after") {
-        options.after = value;
-      } else {
-        const limit = Number(value);
-        if (!Number.isInteger(limit) || limit < 1) {
-          throw new Error("--limit must be a positive integer");
+    switch (arg) {
+      case "--dry-run":
+        options.isDryRun = true;
+        break;
+      case "--after":
+      case "--limit": {
+        const value = argv[++i];
+        if (!value || value.startsWith("--")) {
+          throw new Error(`${arg} requires a value`);
         }
-        options.limit = limit;
+        if (arg === "--after") {
+          options.after = value;
+        } else {
+          const limit = Number(value);
+          if (!Number.isInteger(limit) || limit < 1) {
+            throw new Error("--limit must be a positive integer");
+          }
+          options.limit = limit;
+        }
+        break;
       }
-      continue;
+      default:
+        if (arg.startsWith("-")) {
+          throw new Error(`Unknown option: ${arg}`);
+        }
+        throw new Error(`Unexpected positional argument: ${arg}`);
     }
-    throw new Error(`Unknown argument: ${arg}`);
   }
 
   return options;
