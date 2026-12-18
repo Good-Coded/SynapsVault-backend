@@ -1,4 +1,4 @@
-import { cacheHits, cacheMisses } from "./metrics.js";
+import { cacheCapacityEvictions, cacheCoalescedWaits, cacheHits, cacheMisses } from "./metrics.js";
 
 // Generic in-memory cache with per-entry expiry. Generalizes the bespoke
 // price cache in stellarRegistry.ts so other short-lived caches (catalog reads,
@@ -80,7 +80,10 @@ export function createTtlCache<T>(options: TtlCacheOptions): TtlCache<T> {
       // genuinely new key, evicting the oldest (first-inserted) entry.
       if (maxSize !== undefined && !store.has(key) && store.size >= maxSize) {
         const oldest = store.keys().next().value;
-        if (oldest !== undefined) store.delete(oldest);
+        if (oldest !== undefined) {
+          store.delete(oldest);
+          if (cacheName) cacheCapacityEvictions.inc({ cache: cacheName });
+        }
       }
       store.set(key, { value, expiresAt: now() + (ttlMs ?? defaultTtlMs) });
     },
@@ -89,7 +92,10 @@ export function createTtlCache<T>(options: TtlCacheOptions): TtlCache<T> {
       if (cached !== undefined) return Promise.resolve(cached);
 
       const inFlight = pending.get(key);
-      if (inFlight) return inFlight;
+      if (inFlight) {
+        if (cacheName) cacheCoalescedWaits.inc({ cache: cacheName });
+        return inFlight;
+      }
 
       const promise = (async () => {
         try {
