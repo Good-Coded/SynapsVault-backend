@@ -66,6 +66,24 @@ export const cacheMisses = new Counter({
   registers: [metricsRegistry],
 });
 
+// Incremented each time a maxSize eviction displaces the oldest entry to make
+// room for a new key.  Distinguishes capacity churn from ordinary TTL misses.
+export const cacheCapacityEvictions = new Counter({
+  name: "cache_capacity_evictions_total",
+  help: "Total cache entries evicted due to maxSize capacity cap",
+  labelNames: ["cache"] as const,
+  registers: [metricsRegistry],
+});
+
+// Incremented each time a getOrLoad() call returns an already-in-flight
+// promise instead of starting a new load — i.e. the caller was coalesced.
+export const cacheCoalescedWaits = new Counter({
+  name: "cache_coalesced_waits_total",
+  help: "Total getOrLoad() calls that joined an existing in-flight load rather than starting one",
+  labelNames: ["cache"] as const,
+  registers: [metricsRegistry],
+});
+
 // Webhook Outbox Metrics (#158)
 // Operational measurements specifically for persistent delivery health.
 // Note: Intentionally exported without publisher-ID labels to prevent high cardinality.
