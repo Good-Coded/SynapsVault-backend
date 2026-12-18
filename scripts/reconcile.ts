@@ -17,9 +17,7 @@ import { and, eq, ne } from "drizzle-orm";
 import { db } from "../src/db/client.js";
 import { resources } from "../src/db/schema.js";
 import { getResource, resourceCount } from "../src/services/registryClient.js";
-
-// USDC has 7 decimals on Soroban; 1 USDC == 10_000_000 stroops.
-const STROOPS_PER_USDC = 10_000_000n;
+import { stroopsToUsdc, usdcToStroops } from "../src/utils/usdc.js";
 
 interface MismatchEntry {
   resourceId: string;
@@ -60,26 +58,6 @@ export interface ReconciliationSummary {
   missingOnChain: MissingOnChainEntry[];
   missingInDb: MissingInDbEntry[];
   listingDrift: ListingDriftEntry[];
-}
-
-/** Convert a USDC string like "0.50" to stroops (bigint, 7 decimals). */
-function usdcStringToStroops(usdc: string): bigint {
-  const [whole, fracRaw = ""] = usdc.trim().split(".");
-  const frac = (fracRaw + "0000000").slice(0, 7);
-  const sign = whole.startsWith("-") ? -1n : 1n;
-  const wholeAbs = whole.replace(/^-/, "") || "0";
-  return sign * (BigInt(wholeAbs) * STROOPS_PER_USDC + BigInt(frac || "0"));
-}
-
-/** Convert stroops (bigint) back to a fixed 7-decimal USDC string. */
-function stroopsToUsdcString(stroops: bigint): string {
-  const negative = stroops < 0n;
-  const abs = negative ? -stroops : stroops;
-  const whole = abs / STROOPS_PER_USDC;
-  const frac = abs % STROOPS_PER_USDC;
-  const fracStr = frac.toString().padStart(7, "0").replace(/0+$/, "");
-  const body = fracStr.length > 0 ? `${whole}.${fracStr}` : `${whole}`;
-  return negative ? `-${body}` : body;
 }
 
 /**
@@ -212,13 +190,13 @@ export async function reconcile(): Promise<ReconciliationSummary> {
 
     const problems: string[] = [];
 
-    const dbStroops = usdcStringToStroops(row.price);
+    const dbStroops = usdcToStroops(row.price);
     if (onChain.price !== dbStroops) {
-      problems.push(`price db=${row.price} chain=${stroopsToUsdcString(onChain.price)}`);
+      problems.push(`price db=${row.price} chain=${stroopsToUsdc(onChain.price)}`);
       summary.mismatches.push({
         resourceId: row.id,
         dbPrice: row.price,
-        chainPrice: stroopsToUsdcString(onChain.price),
+        chainPrice: stroopsToUsdc(onChain.price),
         publisherWallet: row.walletAddress,
       });
     }

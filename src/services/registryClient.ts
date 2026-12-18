@@ -15,6 +15,9 @@ import {
 } from "../../packages/registry-client/dist/index.js";
 import { config } from "../config.js";
 import { getLogger } from "../lib/logger.js";
+import { usdcToStroops } from "../utils/usdc.js";
+
+export { stroopsToUsdc, usdcToStroops } from "../utils/usdc.js";
 
 const NETWORK_PASSPHRASE = networkPassphraseForX402(config.NETWORK);
 
@@ -389,10 +392,6 @@ export async function resourceCount(): Promise<number> {
  * Convert a USDC decimal string (e.g. "0.50") to i128 stroops.
  * Stellar USDC uses 7 decimal places: 1 USDC = 10_000_000 stroops.
  */
-export function usdcToStroops(usdc: string): bigint {
-  return BigInt(Math.round(parseFloat(usdc) * 10_000_000));
-}
-
 /**
  * Build an unsigned set_price transaction for the resource owner to sign.
  * Returns the transaction XDR string.

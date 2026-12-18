@@ -53,6 +53,7 @@ import { x402Client } from "@x402/core/client";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
 import { createEd25519Signer } from "@x402/stellar";
 import type { Network } from "@x402/core/types";
+import { usdcToStroops } from "../src/utils/usdc.js";
 
 const BASE_URL = process.env.E2E_BASE_URL || process.env.BASE_URL || "http://localhost:4021";
 const NETWORK_NAME = (process.env.E2E_NETWORK ||
@@ -69,7 +70,6 @@ const SKIP_ONCHAIN = process.env.E2E_SKIP_ONCHAIN === "1";
 const SKIP_PAYWALL = process.env.E2E_SKIP_PAYWALL === "1";
 const VERIFY_TIMEOUT_MS = 60_000;
 const VERIFY_POLL_MS = 2_000;
-const USDC_DECIMALS = 7;
 
 interface JsonResponse<T = unknown> {
   status: number;
@@ -207,17 +207,6 @@ async function pollForVerification(resourceId: string): Promise<VerificationResp
   throw new Error(
     `Verification did not settle within ${VERIFY_TIMEOUT_MS}ms (last status: ${lastStatus})`,
   );
-}
-
-function usdcToStroops(price: string): bigint {
-  const cleaned = price.trim();
-  const [whole, frac = ""] = cleaned.split(".");
-  const padded = (frac + "0".repeat(USDC_DECIMALS)).slice(0, USDC_DECIMALS);
-  const negative = whole.startsWith("-");
-  const wholePart = BigInt((negative ? whole.slice(1) : whole) || "0");
-  const fracPart = BigInt(padded || "0");
-  const result = wholePart * BigInt(10 ** USDC_DECIMALS) + fracPart;
-  return negative ? -result : result;
 }
 
 async function readOnChain(resourceId: string): Promise<OnchainResource | null> {
