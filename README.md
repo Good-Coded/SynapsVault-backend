@@ -25,6 +25,22 @@ npm test
 npm run build && npm start
 ```
 
+### Resumable registry backfill
+
+Run bounded registry backfills by listing resource IDs as the stable keyset cursor:
+
+```bash
+npx tsx scripts/backfill-registry.ts --limit 100
+npx tsx scripts/backfill-registry.ts --after r-100 --limit 100
+```
+
+The progress output includes `lastProcessedId` and `limitReached`. Resume after a
+bounded run with `--after <lastProcessedId>`; IDs at or before the cursor are not
+resubmitted. A failed run lists each failed resource ID in the summary. To revisit
+those failures after correcting the underlying issue, rerun the backfill from the
+beginning (without `--after`) or resume from a cursor before the first failure.
+Already registered rows are detected and skipped automatically.
+
 ## Docker
 
 ```bash

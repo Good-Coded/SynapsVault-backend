@@ -21,6 +21,8 @@ import { contract } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASE, registryClient, registryKeypair } from "../src/services/registryClient.js";
 import { config } from "../src/config.js";
 import { usdcToStroops } from "../src/utils/usdc.js";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 
 interface BackfillStats {
   totalListed: number;
@@ -42,18 +44,43 @@ type RegistrationCandidate = {
   mimeType: string | null;
 };
 
+export type ScanListedResourcesOptions = {
+  after?: string;
+  limit?: number;
+};
+
+export type ScanListedResourcesResult = Pick<
+  BackfillStats,
+  "totalListed" | "alreadyRegistered" | "needsRegistration"
+> & {
+  lastProcessedId: string | null;
+  limitReached: boolean;
+};
+
 export async function scanListedResources(
   onNeedsRegistration: (resource: RegistrationCandidate) => Promise<void>,
-  pageSize = PAGE_SIZE,
-): Promise<Pick<BackfillStats, "totalListed" | "alreadyRegistered" | "needsRegistration">> {
+  pageSizeOrOptions: number | ScanListedResourcesOptions = PAGE_SIZE,
+  scanOptions: ScanListedResourcesOptions = {},
+): Promise<ScanListedResourcesResult> {
+  const pageSize = typeof pageSizeOrOptions === "number" ? pageSizeOrOptions : PAGE_SIZE;
+  const options = typeof pageSizeOrOptions === "number" ? scanOptions : pageSizeOrOptions;
+
   if (!Number.isInteger(pageSize) || pageSize < 1) {
     throw new Error("pageSize must be a positive integer");
   }
+  if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1)) {
+    throw new Error("limit must be a positive integer");
+  }
 
   const stats = { totalListed: 0, alreadyRegistered: 0, needsRegistration: 0 };
-  let cursor: string | undefined;
+  let cursor = options.after;
 
   while (true) {
+    if (options.limit !== undefined && stats.totalListed >= options.limit) break;
+    const remaining = options.limit === undefined
+      ? pageSize
+      : Math.min(pageSize, options.limit - stats.totalListed);
+
     const rows = await db
       .select({
         id: resources.id,
@@ -69,7 +96,7 @@ export async function scanListedResources(
         and(eq(resources.listed, true), ...(cursor ? [gt(resources.id, cursor)] : [])),
       )
       .orderBy(asc(resources.id))
-      .limit(pageSize);
+      .limit(remaining);
 
     for (const resource of rows) {
       cursor = resource.id;
@@ -81,19 +108,63 @@ export async function scanListedResources(
         stats.needsRegistration++;
         await onNeedsRegistration(resource);
       }
+
+      if (options.limit !== undefined && stats.totalListed >= options.limit) break;
     }
 
-    if (rows.length < pageSize) break;
+    if (options.limit !== undefined && stats.totalListed >= options.limit) break;
+    if (rows.length < remaining) break;
   }
 
-  return stats;
+  return {
+    ...stats,
+    lastProcessedId: cursor ?? null,
+    limitReached: options.limit !== undefined && stats.totalListed >= options.limit,
+  };
+}
+
+export function parseBackfillArgs(argv: string[]): {
+  isDryRun: boolean;
+  after?: string;
+  limit?: number;
+} {
+  const options: { isDryRun: boolean; after?: string; limit?: number } = {
+    isDryRun: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--dry-run") {
+      options.isDryRun = true;
+      continue;
+    }
+    if (arg === "--after" || arg === "--limit") {
+      const value = argv[++i];
+      if (!value) throw new Error(`${arg} requires a value`);
+      if (arg === "--after") {
+        options.after = value;
+      } else {
+        const limit = Number(value);
+        if (!Number.isInteger(limit) || limit < 1) {
+          throw new Error("--limit must be a positive integer");
+        }
+        options.limit = limit;
+      }
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  return options;
 }
 
 async function main() {
-  const isDryRun = process.argv.includes("--dry-run");
+  const { isDryRun, after, limit } = parseBackfillArgs(process.argv.slice(2));
 
   console.log("=== SynapsVault Registry Backfill ===");
   console.log(`Mode: ${isDryRun ? "DRY RUN" : "LIVE"}`);
+  console.log(`Start after: ${after ?? "(beginning)"}`);
+  console.log(`Work limit: ${limit ?? "(none)"}`);
   console.log(`Registry Contract: ${config.REGISTRY_CONTRACT_ID}`);
   console.log(`Registry Account: ${registryKeypair.publicKey()}`);
   console.log();
@@ -165,12 +236,34 @@ async function main() {
         .set({ onchainStatus: "failed" })
         .where(eq(resources.id, resource.id));
     }
-  });
+  }, PAGE_SIZE, { after, limit });
   Object.assign(stats, totals);
+
+  console.log(
+    JSON.stringify({
+      event: "backfill_progress",
+      lastProcessedId: totals.lastProcessedId,
+      limitReached: totals.limitReached,
+      totalListed: totals.totalListed,
+      needsRegistration: totals.needsRegistration,
+      registered: stats.registered,
+      failed: stats.failed,
+    }),
+  );
 
   console.log(`Found ${stats.totalListed} listed resources`);
   console.log(`Already registered: ${stats.alreadyRegistered}`);
   console.log(`Needs registration: ${stats.needsRegistration}`);
+  if (totals.limitReached) {
+    console.log();
+    console.log("=== Backfill Summary ===");
+    console.log(`Total listed resources: ${stats.totalListed}`);
+    console.log(`Successfully registered: ${stats.registered}`);
+    console.log(`Failed: ${stats.failed}`);
+    console.log(`Last processed ID: ${totals.lastProcessedId ?? "(none)"}`);
+    console.log(`Limit reached: yes`);
+    console.log(`Resume with: npx tsx scripts/backfill-registry.ts --after ${totals.lastProcessedId}`);
+  }
   console.log();
 
   if (stats.totalListed === 0) {
@@ -197,6 +290,11 @@ async function main() {
   console.log(`Attempted registration: ${stats.needsRegistration}`);
   console.log(`Successfully registered: ${stats.registered}`);
   console.log(`Failed: ${stats.failed}`);
+  console.log(`Last processed ID: ${totals.lastProcessedId ?? "(none)"}`);
+  console.log(`Limit reached: ${totals.limitReached ? "yes" : "no"}`);
+  if (totals.limitReached) {
+    console.log(`Resume with: npx tsx scripts/backfill-registry.ts --after ${totals.lastProcessedId}`);
+  }
 
   if (stats.errors.length > 0) {
     console.log();
@@ -210,7 +308,11 @@ async function main() {
   console.log(`Backfill complete. ${stats.registered} resources registered on-chain.`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const invokedDirectly =
+  process.argv[1] !== undefined &&
+  resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
+
+if (invokedDirectly) {
   main().catch((error) => {
     console.error("Backfill failed:", error);
     process.exit(1);
