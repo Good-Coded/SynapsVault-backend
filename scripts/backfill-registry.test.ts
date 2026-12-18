@@ -1,15 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockSelect, mockFrom, mockWhere, mockOrderBy, mockLimit } = vi.hoisted(() => ({
+const {
+  mockSelect,
+  mockFrom,
+  mockWhere,
+  mockOrderBy,
+  mockLimit,
+  mockUpdate,
+  mockRegister,
+} = vi.hoisted(() => ({
   mockSelect: vi.fn(),
   mockFrom: vi.fn(),
   mockWhere: vi.fn(),
   mockOrderBy: vi.fn(),
   mockLimit: vi.fn(),
+  mockUpdate: vi.fn(),
+  mockRegister: vi.fn(),
 }));
 
 vi.mock("../src/db/client.js", () => ({
-  db: { select: mockSelect },
+  db: { select: mockSelect, update: mockUpdate },
 }));
 
 vi.mock("../src/config.js", () => ({
@@ -18,7 +28,7 @@ vi.mock("../src/config.js", () => ({
 
 vi.mock("../src/services/registryClient.js", () => ({
   NETWORK_PASSPHRASE: "test-network",
-  registryClient: {},
+  registryClient: { register: mockRegister },
   registryKeypair: { publicKey: () => "GTEST" },
 }));
 
@@ -152,5 +162,26 @@ describe("scanListedResources()", () => {
       limit: 25,
     });
     expect(() => parseBackfillArgs(["--limit", "0"])).toThrow(/positive integer/);
+  });
+
+  it("rejects invalid CLI input before DB or registry operations", () => {
+    vi.clearAllMocks();
+
+    expect(() => parseBackfillArgs(["--dry-runn"])).toThrow(
+      /Unknown option: --dry-runn/,
+    );
+    expect(() => parseBackfillArgs(["fixture"])).toThrow(
+      /Unexpected positional argument: fixture/,
+    );
+    expect(() => parseBackfillArgs(["--after", "--limit", "10"])).toThrow(
+      /--after requires a value/,
+    );
+
+    expect(parseBackfillArgs(["--dry-run"])).toEqual({
+      isDryRun: true,
+    });
+    expect(mockSelect).not.toHaveBeenCalled();
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockRegister).not.toHaveBeenCalled();
   });
 });
