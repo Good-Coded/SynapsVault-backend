@@ -9,7 +9,9 @@
  *   npm run seed -- --onchain     # DB + register each resource on Stellar testnet
  */
 
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, notInArray } from "drizzle-orm";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { db } from "../src/db/client.js";
 import { publishers, resources } from "../src/db/schema.js";
 import { registerPublisher } from "../src/services/publisherService.js";
@@ -74,6 +76,29 @@ async function getOrCreateSeedPublisher() {
   return publisher;
 }
 
+export type SeedResourceRow = {
+  id: string;
+  title: string;
+  description: string | null;
+  price: string;
+  contentHash: string | null;
+  mimeType: string | null;
+  verificationStatus: "pending" | "verified" | "rejected" | "skipped" | "review_required";
+  listed: boolean;
+  adminDelistedAt: Date | null;
+  onchainStatus: "none" | "pending" | "registered" | "failed";
+};
+
+export function isModeratedSeedResource(resource: Pick<SeedResourceRow, "verificationStatus" | "adminDelistedAt">): boolean {
+  return (
+    resource.adminDelistedAt != null ||
+    resource.verificationStatus === "rejected" ||
+    resource.verificationStatus === "review_required" ||
+    resource.verificationStatus === "skipped"
+  );
+}
+
+export async function seedResources(publisherId: string, onchain: boolean) {
 async function seedResources(publisherId: string, onchain: boolean) {
   const summary = { attempted: 0, succeeded: 0, failed: 0 };
   const track = async (resource: Parameters<typeof registerOnChain>[0]) => {
@@ -90,11 +115,31 @@ async function seedResources(publisherId: string, onchain: boolean) {
       price: resources.price,
       contentHash: resources.contentHash,
       mimeType: resources.mimeType,
+      verificationStatus: resources.verificationStatus,
+      listed: resources.listed,
+      adminDelistedAt: resources.adminDelistedAt,
       onchainStatus: resources.onchainStatus,
     })
     .from(resources)
     .where(eq(resources.publisherId, publisherId));
 
+  const existingByTitle = new Map<string, SeedResourceRow[]>();
+  for (const row of existing) {
+    const matches = existingByTitle.get(row.title) ?? [];
+    matches.push(row);
+    existingByTitle.set(row.title, matches);
+  }
+
+  for (const sample of SAMPLE_RESOURCES) {
+    const existingMatches = existingByTitle.get(sample.title) ?? [];
+    const recoverable = existingMatches.find((resource) => !isModeratedSeedResource(resource));
+    let resource: SeedResourceRow;
+    let created = false;
+
+    if (recoverable) {
+      resource = recoverable;
+    } else if (existingMatches.length > 0) {
+      console.log(`  Skipping "${sample.title}" (existing resource is intentionally moderated)`);
   const existingByTitle = new Map(existing.map((r) => [r.title, r]));
   const existingTitles = new Set(existingByTitle.keys());
 
@@ -108,25 +153,43 @@ async function seedResources(publisherId: string, onchain: boolean) {
       }
       console.log(`  Skipping "${sample.title}" (already exists)`);
       continue;
+    } else {
+      const createdResource = await createLinkResource({
+        publisherId,
+        title: sample.title,
+        description: sample.description,
+        price: sample.price,
+        walletAddress: config.PAY_TO,
+        externalUrl: sample.externalUrl,
+      });
+      resource = createdResource as SeedResourceRow;
+      created = true;
     }
 
-    const resource = await createLinkResource({
-      publisherId,
-      title: sample.title,
-      description: sample.description,
-      price: sample.price,
-      walletAddress: config.PAY_TO,
-      externalUrl: sample.externalUrl,
-    });
+    // The create and catalog-update operations are intentionally separate:
+    // reruns must repair the row left by an interrupted update.
+    if (!isModeratedSeedResource(resource) && (resource.verificationStatus !== "verified" || !resource.listed)) {
+      await db
+        .update(resources)
+        .set({ verificationStatus: "verified", listed: true })
+        .where(
+          and(
+            eq(resources.id, resource.id),
+            isNull(resources.adminDelistedAt),
+            notInArray(resources.verificationStatus, ["rejected", "review_required", "skipped"]),
+          ),
+        );
+      resource = { ...resource, verificationStatus: "verified", listed: true };
+    }
 
-    // Mark as verified + listed so it appears in the catalog immediately
-    await db
-      .update(resources)
-      .set({ verificationStatus: "verified", listed: true })
-      .where(eq(resources.id, resource.id));
+    console.log(
+      created
+        ? `  Created "${sample.title}" ($${sample.price}) — id: ${resource.id}`
+        : `  Ensured "${sample.title}" is visible — id: ${resource.id}`,
+    );
 
-    console.log(`  Created "${sample.title}" ($${sample.price}) — id: ${resource.id}`);
-
+    if (onchain && resource.onchainStatus !== "registered") {
+      await registerOnChain(resource);
     if (onchain) {
       await track(resource);
     }
@@ -191,7 +254,13 @@ async function main() {
   process.exit(summary.failed > 0 ? 1 : 0);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const invokedDirectly =
+  process.argv[1] !== undefined &&
+  resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
+
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
