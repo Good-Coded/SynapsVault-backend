@@ -28,7 +28,7 @@ vi.mock("@stellar/stellar-sdk", () => ({
 
 import { PgDialect } from "drizzle-orm/pg-core";
 import { resources } from "../src/db/schema.js";
-import { scanListedResources } from "./backfill-registry.js";
+import { parseBackfillArgs, scanListedResources } from "./backfill-registry.js";
 
 describe("scanListedResources()", () => {
   beforeEach(() => {
@@ -84,7 +84,13 @@ describe("scanListedResources()", () => {
       candidates.push(resource.id);
     }, 2);
 
-    expect(totals).toEqual({ totalListed: 3, alreadyRegistered: 1, needsRegistration: 2 });
+    expect(totals).toEqual({
+      totalListed: 3,
+      alreadyRegistered: 1,
+      needsRegistration: 2,
+      lastProcessedId: "r-c",
+      limitReached: false,
+    });
     expect(candidates).toEqual(["r-b", "r-c"]);
     expect(mockLimit.mock.calls.map(([limit]) => limit)).toEqual([2, 2]);
     expect(mockSelect.mock.calls[0][0]).toEqual({
@@ -102,5 +108,49 @@ describe("scanListedResources()", () => {
     const secondPageFilter = dialect.sqlToQuery(mockWhere.mock.calls[1][0]);
     expect(secondPageFilter.params).toContain("r-b");
     expect(secondPageFilter.sql).toContain(">");
+  });
+
+  it("stops at a work limit and resumes after the emitted cursor", async () => {
+    mockLimit
+      .mockResolvedValueOnce([
+        { id: "r-a", title: "A", price: "1", description: null, contentHash: null, mimeType: null, onchainStatus: "none" },
+        { id: "r-b", title: "B", price: "2", description: null, contentHash: null, mimeType: null, onchainStatus: "none" },
+      ])
+      .mockResolvedValueOnce([
+        { id: "r-c", title: "C", price: "3", description: null, contentHash: null, mimeType: null, onchainStatus: "none" },
+      ]);
+
+    const firstRun: string[] = [];
+    const stopped = await scanListedResources(async (resource) => {
+      firstRun.push(resource.id);
+    }, 2, { limit: 2 });
+
+    expect(firstRun).toEqual(["r-a", "r-b"]);
+    expect(stopped).toEqual({
+      totalListed: 2,
+      alreadyRegistered: 0,
+      needsRegistration: 2,
+      lastProcessedId: "r-b",
+      limitReached: true,
+    });
+
+    mockLimit.mockResolvedValueOnce([
+      { id: "r-c", title: "C", price: "3", description: null, contentHash: null, mimeType: null, onchainStatus: "none" },
+    ]);
+    const resumed: string[] = [];
+    await scanListedResources(async (resource) => {
+      resumed.push(resource.id);
+    }, 2, { after: stopped.lastProcessedId!, limit: 1 });
+
+    expect(resumed).toEqual(["r-c"]);
+  });
+
+  it("parses and validates cursor and work-limit arguments", () => {
+    expect(parseBackfillArgs(["--after", "r-42", "--limit", "25", "--dry-run"])).toEqual({
+      isDryRun: true,
+      after: "r-42",
+      limit: 25,
+    });
+    expect(() => parseBackfillArgs(["--limit", "0"])).toThrow(/positive integer/);
   });
 });
