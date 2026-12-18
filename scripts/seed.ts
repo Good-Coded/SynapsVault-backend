@@ -75,15 +75,37 @@ async function getOrCreateSeedPublisher() {
 }
 
 async function seedResources(publisherId: string, onchain: boolean) {
+  const summary = { attempted: 0, succeeded: 0, failed: 0 };
+  const track = async (resource: Parameters<typeof registerOnChain>[0]) => {
+    summary.attempted++;
+    if (await registerOnChain(resource)) summary.succeeded++;
+    else summary.failed++;
+  };
+
   const existing = await db
-    .select({ title: resources.title })
+    .select({
+      id: resources.id,
+      title: resources.title,
+      description: resources.description,
+      price: resources.price,
+      contentHash: resources.contentHash,
+      mimeType: resources.mimeType,
+      onchainStatus: resources.onchainStatus,
+    })
     .from(resources)
     .where(eq(resources.publisherId, publisherId));
 
-  const existingTitles = new Set(existing.map((r) => r.title));
+  const existingByTitle = new Map(existing.map((r) => [r.title, r]));
+  const existingTitles = new Set(existingByTitle.keys());
 
   for (const sample of SAMPLE_RESOURCES) {
     if (existingTitles.has(sample.title)) {
+      const row = existingByTitle.get(sample.title)!;
+      if (onchain && row.onchainStatus !== "registered") {
+        console.log(`  Registering existing "${sample.title}" on-chain (id: ${row.id})`);
+        await track(row);
+        continue;
+      }
       console.log(`  Skipping "${sample.title}" (already exists)`);
       continue;
     }
@@ -106,9 +128,10 @@ async function seedResources(publisherId: string, onchain: boolean) {
     console.log(`  Created "${sample.title}" ($${sample.price}) — id: ${resource.id}`);
 
     if (onchain) {
-      await registerOnChain(resource);
+      await track(resource);
     }
   }
+  return summary;
 }
 
 async function registerOnChain(resource: {
@@ -118,7 +141,7 @@ async function registerOnChain(resource: {
   price: string;
   contentHash: string | null;
   mimeType: string | null;
-}) {
+}): Promise<boolean> {
   try {
     const metadata = JSON.stringify({
       title: resource.title,
@@ -143,8 +166,10 @@ async function registerOnChain(resource: {
       .where(eq(resources.id, resource.id));
 
     console.log(`    ✓ Registered on-chain`);
+    return true;
   } catch (err) {
     console.warn(`    ⚠ On-chain registration failed: ${(err as Error).message}`);
+    return false;
   }
 }
 
@@ -155,10 +180,15 @@ async function main() {
   if (onchain) console.log("  (--onchain: will register on Stellar testnet)");
 
   const publisher = await getOrCreateSeedPublisher();
-  await seedResources(publisher.id, onchain);
+  const summary = await seedResources(publisher.id, onchain);
 
+  if (onchain) {
+    console.log(
+      `On-chain registrations: ${summary.succeeded} succeeded, ${summary.failed} failed (of ${summary.attempted})`,
+    );
+  }
   console.log("Done.");
-  process.exit(0);
+  process.exit(summary.failed > 0 ? 1 : 0);
 }
 
 main().catch((err) => {
