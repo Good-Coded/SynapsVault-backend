@@ -33,7 +33,10 @@ function parseArgs(argv: string[]) {
     after?: string;
     maxBatches?: number;
     fields: SecretField[];
-  } = { dryRun: false, encryptPlaintext: false, batchSize: 100, fields: ["signingSecret", "webhookSecret"] };
+  } = { dryRun: false, encryptPlaintext: false, batchSize: 100, fields: [] };
+
+  const fieldsSet = new Set<SecretField>();
+  let explicitFields = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -51,12 +54,23 @@ function parseArgs(argv: string[]) {
       case "--field": {
         const f = value();
         if (f !== "signing" && f !== "webhook") throw new Error("--field must be 'signing' or 'webhook'");
-        opts.fields = [f === "signing" ? "signingSecret" : "webhookSecret"];
+        const field = f === "signing" ? "signingSecret" : "webhookSecret";
+        if (fieldsSet.has(field)) throw new Error(`Duplicate --field: '${f}' specified multiple times`);
+        fieldsSet.add(field);
+        explicitFields = true;
         break;
       }
       default: throw new Error(`Unknown argument: ${arg}`);
     }
   }
+
+  // If explicit fields were specified, use them; otherwise use defaults
+  if (explicitFields) {
+    opts.fields = Array.from(fieldsSet);
+  } else {
+    opts.fields = ["signingSecret", "webhookSecret"];
+  }
+
   return opts;
 }
 
