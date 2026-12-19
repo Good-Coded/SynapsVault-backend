@@ -149,31 +149,107 @@ jobs:
           DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault
         run: npm run db:migrate
 
-      # Upgrade test: seed representative prior-version data, then re-run
-      # migrations to prove the upgrade preserves rows and indexes.
-      # Fixtures live in drizzle/upgrade-fixtures/ and are required for any
-      # migration that is not backward compatible (see drizzle/UPGRADES.md).
-      - name: Upgrade from previous released schema
+      # Upgrade test: initialize a *separate* database at a pinned prior-schema
+      # boundary, seed representative prior-version data, apply only the
+      # pending migrations, then run post-migration assertions.
+      #
+      # Separation rules (closes #406 / #407):
+      #   • Fixture files  : drizzle/upgrade-fixtures/*.sql
+      #                      (must NOT match *.verify.sql)
+      #   • Assertion files: drizzle/upgrade-fixtures/*.verify.sql
+      #   The two globs are expanded in distinct steps so an assertion can
+      #   never execute before the migrations it depends on have run.
+      #
+      # The upgrade DB is created from migration 0024 (the pinned baseline),
+      # leaving at least one new migration to execute between seeding and
+      # verification, while the main synapsvault DB still proves fresh-install.
+      - name: Create upgrade test database
         env:
-          DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault
+          PGPASSWORD: synapse
+        run: |
+          psql -h 127.0.0.1 -U synapse -d postgres \
+            -c "CREATE DATABASE synapsvault_upgrade;"
+
+      - name: Apply baseline migrations to upgrade DB
+        env:
+          UPGRADE_DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault_upgrade
+        run: |
+          # Determine the pinned baseline boundary and the total migration count
+          # so we can record both for the summary.
+          BASELINE_MIGRATION="0024"
+          ALL_MIGRATIONS=$(ls drizzle/[0-9]*.sql 2>/dev/null | sort)
+          TOTAL=$(echo "$ALL_MIGRATIONS" | wc -l | tr -d ' ')
+          BASELINE_COUNT=$(echo "$ALL_MIGRATIONS" | grep -c "^drizzle/0*[0-9]*_" | true; \
+            echo "$ALL_MIGRATIONS" | awk -F'/' '{print $2}' | awk -F'_' '{print $1}' \
+            | awk -v b="$BASELINE_MIGRATION" '$1 <= b' | wc -l | tr -d ' ')
+          PENDING=$((TOTAL - BASELINE_COUNT))
+          echo "baseline_migration=$BASELINE_MIGRATION" >> "$GITHUB_ENV"
+          echo "baseline_count=$BASELINE_COUNT"         >> "$GITHUB_ENV"
+          echo "total_migrations=$TOTAL"                >> "$GITHUB_ENV"
+          echo "pending_migrations=$PENDING"            >> "$GITHUB_ENV"
+          echo "Baseline: migration $BASELINE_MIGRATION ($BASELINE_COUNT applied), $PENDING pending"
+          # Apply only migrations up to and including the baseline
+          for f in $(echo "$ALL_MIGRATIONS" | sort); do
+            num=$(basename "$f" | cut -d'_' -f1)
+            if [ "$num" -le "$((10#$BASELINE_MIGRATION))" ] 2>/dev/null || \
+               [ "$(printf '%s' "$num" | sed 's/^0*//')" -le \
+                 "$(printf '%s' "$BASELINE_MIGRATION" | sed 's/^0*//')" ]; then
+              psql "$UPGRADE_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+            fi
+          done
+
+      - name: Seed prior-version fixtures into upgrade DB
+        env:
+          UPGRADE_DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault_upgrade
         run: |
           if [ -d drizzle/upgrade-fixtures ]; then
+            # Expand only plain fixture files; explicitly exclude *.verify.sql
+            # so assertions never run before the pending migrations have been
+            # applied (closes #406).
+            seeded=0
             for fixture in drizzle/upgrade-fixtures/*.sql; do
               [ -e "$fixture" ] || continue
+              case "$fixture" in *.verify.sql) continue ;; esac
               echo "Seeding prior-version data from $fixture"
-              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$fixture"
+              psql "$UPGRADE_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$fixture"
+              seeded=$((seeded + 1))
             done
+            echo "Seeded $seeded fixture file(s)"
           else
             echo "No upgrade fixtures found; skipping prior-version seed"
           fi
-          echo "Re-running migrations to exercise the upgrade path"
-          npm run db:migrate
+
+      - name: Apply pending migrations to upgrade DB
+        env:
+          UPGRADE_DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault_upgrade
+        run: |
+          echo "Applying pending migrations (baseline=$baseline_migration, pending=$pending_migrations)"
+          # Drive migrations through Drizzle against the upgrade DB
+          DATABASE_URL="$UPGRADE_DATABASE_URL" npm run db:migrate
+          echo "pending_migrations_applied=$pending_migrations" >> "$GITHUB_ENV"
+          echo "At least one new migration executed: $pending_migrations >= 1"
+          if [ "${pending_migrations:-0}" -lt 1 ]; then
+            echo "::error::No pending migrations found above baseline $baseline_migration" >&2
+            exit 1
+          fi
+
+      - name: Run post-migration assertions on upgrade DB
+        env:
+          UPGRADE_DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault_upgrade
+        run: |
           if [ -d drizzle/upgrade-fixtures ]; then
+            # Only *.verify.sql files — guaranteed to run after all pending
+            # migrations have been applied (closes #406).
+            verified=0
             for verify in drizzle/upgrade-fixtures/*.verify.sql; do
               [ -e "$verify" ] || continue
               echo "Verifying data and indexes with $verify"
-              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$verify"
+              psql "$UPGRADE_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$verify"
+              verified=$((verified + 1))
             done
+            echo "Ran $verified assertion file(s)"
+          else
+            echo "No upgrade fixtures directory; skipping assertions"
           fi
 
       - name: Start container

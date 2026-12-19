@@ -52,8 +52,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Run migrations
+        id: migrations
         run: npm run db:migrate
       - name: Seed via SQL
+        id: seed
         run: |
           PGPASSWORD=synapse psql -h 127.0.0.1 -U synapse -d synapsvault << 'SQL'
           INSERT INTO publishers (id, name, email, wallet_address, api_key_hash, created_at)
@@ -90,6 +92,7 @@ jobs:
           UNION ALL SELECT 'resources', COUNT(*)::text FROM resources;
           SQL
       - name: Build
+        id: build
         run: npm run build
       - name: Start server (non-blocking)
         run: |
@@ -101,32 +104,89 @@ jobs:
           # Check if still running
           pgrep -f "node dist/index.js" && echo "Server process alive" || echo "Server process DIED"
       - name: Verify catalog
+        id: verify
         run: |
           CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/health || echo "0")
           echo "Health HTTP status: $CODE"
-          if [ "$CODE" = "200" ]; then
-            echo "=== /resources ==="
-            curl -s http://localhost:3000/resources | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          items=d.get('resources',d.get('data',d if isinstance(d,list) else []))
-          print(f'CATALOG: {len(items)} resources')
-          for r in items:
-            print(f'  {r.get(\"title\",\"?\")} @ {r.get(\"price\",\"?\")} USDC')
-            "
-            echo "=== /admin/stats ==="
-            curl -s http://localhost:3000/admin/stats -H "X-Admin-Key: $ADMIN_API_KEY"
-            echo "::notice::Backend running - catalog verified"
-          else
-            echo "::error::Server not responding on :3000"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Server not responding on :3000 (HTTP $CODE)"
             echo "Full server log:"
             cat /tmp/server.log || true
             exit 1
           fi
+
+          echo "=== /resources ==="
+          RESOURCES_JSON=$(curl -s http://localhost:3000/resources)
+          RESOURCE_COUNT=$(echo "$RESOURCES_JSON" | python3 -c "
+          import sys,json
+          d=json.load(sys.stdin)
+          items=d.get('resources',d.get('data',d if isinstance(d,list) else []))
+          print(len(items))
+          for r in items:
+            print(f'  {r.get(\"title\",\"?\")} @ {r.get(\"price\",\"?\")} USDC', file=__import__('sys').stderr)
+          " 2>/tmp/resource_lines.txt)
+          cat /tmp/resource_lines.txt || true
+          echo "CATALOG: $RESOURCE_COUNT resources"
+          if [ "$RESOURCE_COUNT" != "3" ]; then
+            echo "::error::Expected 3 resources, got $RESOURCE_COUNT" >&2
+            exit 1
+          fi
+
+          # Validate admin/stats: must return HTTP 200 and match seeded counts.
+          # The key is never printed to avoid leaking it in logs (closes #404).
+          echo "=== /admin/stats ==="
+          STATS_RESPONSE=$(curl -s -o /tmp/stats.json -w "%{http_code}" \
+            http://localhost:3000/admin/stats \
+            -H "X-Admin-Key: $ADMIN_API_KEY")
+          if [ "$STATS_RESPONSE" != "200" ]; then
+            echo "::error::admin/stats returned HTTP $STATS_RESPONSE (expected 200 — check ADMIN_API_KEY secret)" >&2
+            cat /tmp/stats.json || true
+            exit 1
+          fi
+          python3 - <<'PYEOF'
+          import json, sys
+          with open('/tmp/stats.json') as f:
+              stats = json.load(f)
+          publishers = stats.get('publishers', stats.get('publisherCount', stats.get('totalPublishers')))
+          resources  = stats.get('resources',  stats.get('resourceCount',  stats.get('totalResources')))
+          errors = []
+          if str(publishers) != '2':
+              errors.append(f'publishers: expected 2, got {publishers}')
+          if str(resources) != '3':
+              errors.append(f'resources: expected 3, got {resources}')
+          if errors:
+              print('::error::Stats mismatch — ' + '; '.join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f'Stats OK: {publishers} publishers, {resources} resources')
+          PYEOF
+          echo "::notice::Backend running — catalog and admin stats verified"
+
       - name: Summary
         if: always()
         run: |
-          echo "## SynapsVault Backend" >> $GITHUB_STEP_SUMMARY
-          echo "- Migrations: done" >> $GITHUB_STEP_SUMMARY
-          echo "- DB seed: 2 publishers, 3 resources" >> $GITHUB_STEP_SUMMARY
-          echo "- Build: done (see logs for runtime status)" >> $GITHUB_STEP_SUMMARY
+          # Derive each line from the named step's outcome so a failure or skip
+          # is accurately reflected rather than always claiming success (#405).
+          migration_result="${{ steps.migrations.outcome }}"
+          seed_result="${{ steps.seed.outcome }}"
+          build_result="${{ steps.build.outcome }}"
+          verify_result="${{ steps.verify.outcome }}"
+
+          status_icon() {
+            case "$1" in
+              success)  echo "✅" ;;
+              failure)  echo "❌" ;;
+              skipped)  echo "⏭️" ;;
+              *)        echo "⚠️" ;;
+            esac
+          }
+
+          {
+            echo "## SynapsVault Backend Seed Run"
+            echo ""
+            echo "| Step | Result |"
+            echo "|------|--------|"
+            echo "| Migrations | $(status_icon "$migration_result") \`$migration_result\` |"
+            echo "| DB seed (2 publishers, 3 resources) | $(status_icon "$seed_result") \`$seed_result\` |"
+            echo "| Build | $(status_icon "$build_result") \`$build_result\` |"
+            echo "| Catalog + admin stats verify | $(status_icon "$verify_result") \`$verify_result\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
